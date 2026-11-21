@@ -86,7 +86,8 @@ class ScanCodeKeyboard:
             err = ctypes.GetLastError()
             raise RuntimeError(f"SendInput was blocked (error {err}). If Roblox runs as "
                                "Administrator, run this tool as Administrator too")
-        # Always send KEYUP, even if the hold sleep is interrupted.
+        # Always send KEYUP, even if the hold sleep is interrupted, so a key is
+        # never left stuck down (a stuck Backspace would eat the next letters).
         try:
             time.sleep(self.hold)
         finally:

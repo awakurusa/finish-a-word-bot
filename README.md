@@ -107,7 +107,7 @@ Run `.venv\\Scripts\\python -m finish_the_word --diagnose` (as Administrator if 
 .venv\Scripts\python -m finish_the_word --test-keys
 ```
 
-It waits 5 seconds, brings Roblox to the front and types `aaaa` (scan codes), `bbbb` (virtual keys + scan codes), `cccc` (pydirectinput), `dddd` (pyautogui). Put Roblox somewhere the typed letters are visible (e.g. the chat box). Whichever letters appear are the methods that work; set `typing_backend` in `config.json` to that method's name (`sendinput`, `sendinput_vk`, `pydirectinput`, `pyautogui`). To check the tool itself works, run it against Notepad: `--test-keys --window Notepad`. If it works in Notepad but not Roblox, the game is rejecting that input type or is running elevated (run PowerShell as Administrator).
+It waits 5 seconds, brings Roblox to the front and types `aaaa` (scan codes), `bbbb` (virtual keys + scan codes), `cccc` (pydirectinput), `dddd` (pyautogui). Then it runs a Backspace test with your configured method: it types `abcdef`, presses Backspace 3 times and types `zzz`; you should end up with `abczzz`. Put Roblox somewhere the typed letters are visible (e.g. the chat box). Whichever letters appear are the methods that work; set `typing_backend` in `config.json` to that method's name (`sendinput`, `sendinput_vk`, `pydirectinput`, `pyautogui`). To check the tool itself works, run it against Notepad: `--test-keys --window Notepad`. If it works in Notepad but not Roblox, the game is rejecting that input type or is running elevated (run PowerShell as Administrator).
 
 If keys sometimes register and sometimes don't, raise `key_hold` (default `0.05`, seconds each key stays down) and `typing_delay` (default `0.04`) in `config.json`; Roblox only reads keys once per frame, so very short presses can be missed on low FPS.
 
@@ -158,7 +158,12 @@ Created when you first save settings from the GUI. Key options:
 | `ocr_backend` | `tesseract` | Or `easyocr` (`pip install easyocr`, heavier) |
 | `retry_after` | `1.5` | If the same prompt is still showing this many seconds after the word was typed, assume the game refused it (e.g. an opponent already used it) and try the next-best word |
 | `auto_ban_rejected` | `false` | Also ban the refused word permanently. Only for games that refuse *invalid* words; leave off if refusals are words opponents already used |
-| `clear_before_retry` | `true` | The game leaves a refused word in the box, so Backspace is pressed once per letter the bot typed before trying the next word. Set `false` if your game clears the box itself |
+| `clear_before_retry` | `true` | The game leaves a refused word in the box, so when the bot types again shortly after its last attempt (whatever prompt text it reads now) it presses Backspace once per letter it typed first. Set `false` if your game clears the box itself |
+| `erase_delay` | `0.03` | Seconds between Backspace presses. Backspace is held for `key_hold` (50 ms) like every other key: Roblox samples keys once per frame and misses shorter presses, which leaves letters behind |
+| `erase_extra` | `2` | Press this many more Backspaces than letters typed. The game won't delete the prompt, so extras are harmless and cover a dropped key |
+| `erase_pause` | `0.2` | Pause after erasing, before typing the next word, so the game has registered the deletion |
+| `erase_window` | `5.0` | Only erase if the bot last typed within this many seconds. A refusal shows up within a couple of seconds; a new turn after an accepted word has a clean box, so erasing there would only waste time |
+| `debug_log` | `true` | Write `ftw_debug.log` (rewritten each run): what was read, what was decided, which keys were pressed |
 | `hotkey` | `F8` | Global start/stop key |
 
 ## How the pieces behave

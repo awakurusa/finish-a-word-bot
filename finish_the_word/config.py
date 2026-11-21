@@ -110,6 +110,19 @@ class Config:
     # press Backspace once per letter the bot typed. Set False if your game
     # clears the box itself.
     clear_before_retry: bool = True
+    # Backspace is held for key_hold like every other key: Roblox samples keys once
+    # per frame and silently misses presses shorter than ~50 ms, which leaves
+    # letters behind and makes erasing and typing seem to overlap.
+    erase_delay: float = 0.03           # seconds between Backspace presses
+    erase_pause: float = 0.2            # let the game register the deletion before typing
+    # Press this many MORE Backspaces than letters typed. The game won't delete the
+    # prompt letters, so extras are harmless and cover a miscount or dropped key.
+    erase_extra: int = 2
+    # Only erase if the bot last typed this recently (seconds). A refusal shows up
+    # within a couple of seconds; a new turn with an accepted word comes later and
+    # has a clean box, so erasing there would just waste time.
+    erase_window: float = 5.0
+    debug_log: bool = True              # write ftw_debug.log (what was read/decided/pressed)
     hotkey: str = "F8"                  # global start/stop toggle (Windows)
 
     # --------------------------------------------------------------------

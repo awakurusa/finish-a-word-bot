@@ -30,6 +30,9 @@ class FakeTyper:
         self.last_typed_len = len(word) - skip
         return TypeResult(self.ok, "typed" if self.ok else "no focus")
 
+    def reset_box(self):
+        self.last_typed_len = 0
+
 
 @pytest.fixture(scope="module")
 def db():
@@ -116,14 +119,16 @@ def test_same_prompt_again_after_clear(db):
     assert len(typer.typed) == 2 and typer.typed[0] != typer.typed[1]
 
 
-def test_typing_failure_retries_next_poll(db):
+def test_typing_failure_retries_the_same_word_after_a_short_backoff(db):
     eng, ocr, typer = make(db)
     typer.ok = False
     ocr.text = "st"
     for i in range(4):
         eng.step(frame(10), now=i * 0.1)
-    assert len(typer.typed) >= 2  # not marked as submitted
-    assert not db.used
+    assert len(typer.typed) == 1                 # backing off, not hammering the keyboard
+    eng.step(frame(10), now=1.0)
+    assert len(typer.typed) == 2 and typer.typed[0] == typer.typed[1]
+    assert not db.used                           # a failed injection never burns a word
 
 
 def test_no_match_is_graceful(db):
@@ -256,7 +261,7 @@ def test_retry_erases_what_the_previous_attempt_typed(db):
     first_len = typer.last_typed_len
     assert first_len > 0 and typer.erases == [0]
     eng.step(frame(10), now=2.0)                 # prompt unchanged: refused -> retry
-    assert typer.erases == [0, first_len]
+    assert typer.erases == [0, first_len + eng.cfg.erase_extra]
 
 
 def test_retry_does_not_erase_when_disabled(db):
@@ -265,7 +270,71 @@ def test_retry_does_not_erase_when_disabled(db):
     eng.step(frame(10), now=2.0)
     assert typer.erases == [0, 0]
 
-    
+
+def test_erases_even_when_prompt_flickers_away_and_comes_back(db):
+    eng, ocr, typer = make(db, selection="reliable", retry_after=60)
+    _run(eng, ocr, "st", 0)                      # types a word, prompt "st"
+    first_len = typer.last_typed_len
+    ocr.text = ""                                # game refuses; prompt briefly vanishes
+    for i in range(4):
+        eng.step(frame(200 + i), now=1 + i * 0.1)
+    _run(eng, ocr, "st", 2)                      # same prompt returns: "new" prompt branch
+    assert len(typer.typed) == 2 and typer.erases == [0, first_len + eng.cfg.erase_extra]
+
+
+def test_no_erase_after_the_other_players_turn(db):
+    eng, ocr, typer = make(db, selection="reliable")
+    _run(eng, ocr, "st", 0)
+    eng.step(frame(10), now=1.0, turn=False)     # other player's turn: box is fresh
+    ocr.text = "st"
+    for i in range(4):
+        eng.step(frame(10), now=2 + i * 0.1, turn=True)
+    assert len(typer.typed) == 2 and typer.erases == [0, 0]
+
+
+def test_no_erase_when_the_leftover_word_is_old(db):
+    eng, ocr, typer = make(db, selection="reliable", retry_after=999, erase_window=10)
+    _run(eng, ocr, "st", 0)
+    ocr.text = ""
+    for i in range(4):
+        eng.step(frame(200 + i), now=1 + i * 0.1)
+    _run(eng, ocr, "st", 60)                     # a minute later: fresh turn, empty box
+    assert typer.erases == [0, 0]
+
+
+def test_erases_after_an_ocr_misread_led_to_typing_for_the_wrong_prompt(db):
+    eng, ocr, typer = make(db, selection="reliable", retry_after=999)
+    _run(eng, ocr, "st", 0)
+    ocr.text = "sx"                              # misread: bot types a word for "sx"
+    for i in range(4):
+        eng.step(frame(100 + i), now=1 + i * 0.1)
+    ocr.text = "st"                              # real prompt comes back
+    for i in range(4):
+        eng.step(frame(200 + i), now=2 + i * 0.1)
+    assert len(typer.typed) == 3
+    assert typer.erases[0] == 0 and all(e > 0 for e in typer.erases[1:])
+
+
+def test_debug_log_records_reads_decisions_and_erase(db, tmp_path):
+    from finish_the_word import debuglog
+
+    eng, ocr, typer = make(db, selection="reliable", retry_after=1.0)
+    _run(eng, ocr, "st", 0)
+    eng.step(frame(10), now=2.0)                 # refused -> retry with erase
+    text = debuglog._PATH.read_text(encoding="utf-8")
+    assert "read 'st'" in text and "submit prompt='st'" in text
+    assert "treating as refused" in text and f"erase={typer.erases[1]}" in text
+
+
+def test_erases_more_backspaces_than_letters_typed(db):
+    for extra in (0, 5):
+        eng, ocr, typer = make(db, selection="reliable", retry_after=1.0, erase_extra=extra)
+        _run(eng, ocr, "st", 0)
+        typed_letters = typer.last_typed_len
+        eng.step(frame(10), now=2.0)             # refused -> retry
+        assert typer.erases[1] == typed_letters + extra
+
+
 def test_partial_typing_failure_is_cleaned_before_retry(db):
     class PartialFailureTyper(FakeTyper):
         def type_word(self, word, skip=0, erase=0):
@@ -278,9 +347,7 @@ def test_partial_typing_failure_is_cleaned_before_retry(db):
             self.last_typed_len = len(word) - skip
             return TypeResult(True, "typed")
 
-    eng, ocr, _ = make(
-        db, selection="reliable", poll_interval=0.15, clear_before_retry=False
-    )
+    eng, ocr, _ = make(db, selection="reliable", poll_interval=0.15, clear_before_retry=False)
     eng.typer = typer = PartialFailureTyper()
     _run(eng, ocr, "st", 0)
     assert len(typer.typed) == 1
@@ -288,5 +355,45 @@ def test_partial_typing_failure_is_cleaned_before_retry(db):
     assert len(typer.typed) == 1
     eng.step(frame(10), now=0.8)
     assert len(typer.typed) == 2
-    assert typer.typed[0] == typer.typed[1]  # failed injection retries same word
-    assert typer.erases == [0, 2]            # remove only the two confirmed chars
+    assert typer.typed[0] == typer.typed[1]                     # failed injection retries same word
+    assert typer.erases == [0, 2 + eng.cfg.erase_extra]         # cleaned even with clear_before_retry off
+
+
+def test_busy_keyboard_is_not_a_failure_or_a_refusal(db):
+    class BusyTyper(FakeTyper):
+        def type_word(self, word, skip=0, erase=0):
+            self.typed.append(word)
+            self.last_typed_len = 99                 # somebody else's in-flight count: must be ignored
+            return TypeResult(False, "Typing is already in progress", busy=True)
+
+    eng, ocr, _ = make(db, selection="reliable")
+    eng.typer = typer = BusyTyper()
+    _run(eng, ocr, "st", 0)
+    assert eng._typing_failed is False and eng._dirty_at is None
+    assert eng._submitted_prompt is None             # not marked answered: next poll just tries again
+    eng.step(frame(10), now=0.5)
+    assert len(typer.typed) >= 2 and typer.typed[0] == typer.typed[1]
+
+
+def test_box_is_forgotten_when_cleanup_is_off_or_the_turn_moved_on(db):
+    eng, ocr, typer = make(db, selection="reliable", clear_before_retry=False, retry_after=1.0)
+    _run(eng, ocr, "st", 0)
+    eng.step(frame(10), now=2.0)                     # refused -> retry, but cleanup disabled
+    assert typer.erases == [0, 0]
+
+    eng, ocr, typer = make(db, selection="reliable")
+    _run(eng, ocr, "st", 0)
+    assert typer.last_typed_len > 0
+    eng.step(frame(10), now=1.0, turn=False)         # other player's turn: box is fresh
+    assert typer.last_typed_len == 0 and eng._dirty_at is None
+
+
+def test_accepted_word_does_not_make_the_next_turn_erase(db):
+    # a normal next turn comes later than erase_window; erasing there only wastes time
+    eng, ocr, typer = make(db, selection="reliable", retry_after=999)
+    assert eng.cfg.erase_window <= 6
+    _run(eng, ocr, "st", 0)
+    ocr.text = "th"
+    for i in range(4):
+        eng.step(frame(200), now=8 + i * 0.1)
+    assert len(typer.typed) == 2 and typer.erases == [0, 0]

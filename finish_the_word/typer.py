@@ -1,11 +1,11 @@
 """Keyboard automation. Knows nothing about OCR or dictionaries."""
 from __future__ import annotations
 
-import time
 import threading
+import time
 from dataclasses import dataclass
 
-from . import winutil
+from . import debuglog, winutil
 from .config import Config
 
 
@@ -17,6 +17,7 @@ ADMIN_MESSAGE = ("'{title}' is running as Administrator, so Windows blocks this 
 class TypeResult:
     ok: bool
     message: str = ""
+    busy: bool = False          # another typing job holds the keyboard; nothing was pressed
 
 
 class _PyAutoGuiKeyboard:
@@ -47,7 +48,9 @@ class Typer:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._kb = None
-        self.last_typed_len = 0     # characters still present from the latest attempt
+        # How many of OUR characters are believed to be sitting in the game's box
+        # (kept exact even when typing fails half way). A retry erases this many.
+        self.last_typed_len = 0
         self._type_lock = threading.Lock()
 
     def _backend(self):
@@ -104,20 +107,28 @@ class Typer:
                     f"(is it open, visible and not minimised? is the title right?)")
         return None
 
+    def reset_box(self) -> None:
+        """The box is known to be fresh (new turn): forget what we typed."""
+        self.last_typed_len = 0
+
     def type_word(self, word: str, skip: int = 0, erase: int = 0) -> TypeResult:
-        """Serialize keyboard jobs so manual and automatic typing cannot overlap."""
+        """Type `word`. The first `skip` letters are not typed because the game
+        already shows them (the prompt); the rest and Enter are. `erase` presses
+        Backspace that many times first, to clear a refused word the game left
+        in the box (the game never deletes the prompt, so too many is harmless).
+
+        One job at a time: a second call while one is running returns busy=True
+        without touching the keyboard, so erasing and typing can never interleave.
+        """
         if not self._type_lock.acquire(blocking=False):
-            return TypeResult(False, "Typing is already in progress")
+            return TypeResult(False, "Typing is already in progress", busy=True)
         try:
             return self._type_word_locked(word, skip, erase)
         finally:
             self._type_lock.release()
 
-    def _type_word_locked(self, word: str, skip: int = 0, erase: int = 0) -> TypeResult:
-        """Type `word`; `last_typed_len` tracks text still present after partial failures."""
+    def _type_word_locked(self, word: str, skip: int, erase: int) -> TypeResult:
         cfg = self.cfg
-        # Until Backspace succeeds, the requested old characters are still present.
-        self.last_typed_len = max(0, int(erase))
         if not word or not word.isalpha():
             return TypeResult(False, "Refusing to type an invalid word")
         skip = max(0, min(skip, len(word) - 1))     # always type at least one letter
@@ -130,8 +141,9 @@ class Typer:
         problem = self._ensure_focus()
         if problem:
             return TypeResult(False, problem)
-        remaining_erase = max(0, int(erase))
-        typed_this_attempt = 0
+        # `last_typed_len` is updated after EVERY key that was really pressed, so if
+        # anything fails half way it still says exactly what is left in the box.
+        present = max(0, self.last_typed_len)
         try:
             kb = self._backend()
             if cfg.input_pos:
@@ -142,27 +154,30 @@ class Typer:
                 else:
                     kb.press_key(cfg.focus_key)
             time.sleep(cfg.pre_type_delay)
-            for _ in range(remaining_erase):
-                kb.press_backspace()
-                remaining_erase -= 1
-                if cfg.typing_delay > 0:
-                    time.sleep(cfg.typing_delay)
-            self.last_typed_len = 0
+            debuglog.log(f"typer: word='{word}' skip={skip} erase={erase} present={present} "
+                         f"backend={cfg.typing_backend} -> backspace x{erase}, "
+                         f"letters '{to_type}', enter={cfg.press_enter}")
+            if erase > 0:
+                for _ in range(erase):
+                    kb.press_backspace()
+                    present = max(0, present - 1)
+                    self.last_typed_len = present
+                    if cfg.erase_delay > 0:
+                        time.sleep(cfg.erase_delay)
+                if cfg.erase_pause > 0:     # let the game register the deletion before typing
+                    time.sleep(cfg.erase_pause)
             for ch in to_type.lower():
                 kb.press_char(ch)
-                typed_this_attempt += 1
-                self.last_typed_len = typed_this_attempt
+                present += 1
+                self.last_typed_len = present
                 if cfg.typing_delay > 0:
                     time.sleep(cfg.typing_delay)
             if cfg.press_enter:
                 time.sleep(cfg.pre_type_delay)
                 kb.press_enter()
         except ImportError as e:
-            self.last_typed_len = remaining_erase + typed_this_attempt
             return TypeResult(False, f"Typing library missing: {e.name}")
         except Exception as e:  # incl. pyautogui.FailSafeException
-            # Preserve any old characters not yet erased plus the new characters
-            # whose key presses completed. The engine uses this exact count on retry.
-            self.last_typed_len = remaining_erase + typed_this_attempt
             return TypeResult(False, f"Typing failed: {type(e).__name__}: {e}")
-        return TypeResult(True, f"Typed {shown}")
+        erased = f", after {erase} backspace{'s' if erase != 1 else ''}" if erase > 0 else ""
+        return TypeResult(True, f"Typed {shown}{erased}")

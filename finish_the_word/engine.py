@@ -10,7 +10,7 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from . import winutil
+from . import debuglog, winutil
 from .capture import CaptureError, ScreenCapture
 from .config import Config
 from .dictionary import Solution, WordDB, load_db
@@ -53,6 +53,11 @@ class Engine:
         self.turn = turn or TurnDetector(cfg, self.capture, self.ocr)
         self.on_state = on_state
         self.state = State()
+        debuglog.enabled = cfg.debug_log
+        debuglog.log(f"engine start: clear_before_retry={cfg.clear_before_retry} "
+                     f"erase_window={cfg.erase_window} erase_pause={cfg.erase_pause} "
+                     f"retry_after={cfg.retry_after} retry_next_word={cfg.retry_next_word} "
+                     f"skip_prompt_letters={cfg.skip_prompt_letters} match_mode={cfg.match_mode}")
 
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -69,8 +74,13 @@ class Engine:
         self._submitted_at = 0.0
         self._attempted: set[str] = set()
         self._last_typed = ""
-        self._pending_erase = 0
+        # When we last typed into the box. What we typed may still be sitting there
+        # (the game keeps refused words), whatever prompt text is read next.
+        self._dirty_at: float | None = None
+        # Last attempt failed half way (focus lost, SendInput blocked...): that is
+        # NOT a refused word, so retry the same answer after cleaning up.
         self._typing_failed = False
+        self._logged_read = ""
 
     def _emit(self, **changes) -> None:
         for k, v in changes.items():
@@ -109,6 +119,9 @@ class Engine:
         if turn is False:  # someone else's turn: keep watching, never answer
             self._candidate, self._candidate_count = "", 0
             self._submitted_prompt = None   # so we answer again when our turn comes
+            self._dirty_at = None           # the turn moved on, so the box is fresh
+            self._typing_failed = False
+            self._forget_box()
             self._emit(status="Waiting for your turn…")
             return
 
@@ -116,6 +129,8 @@ class Engine:
             self._candidate, self._candidate_count = "", 0
             self._empty_reads += 1
             if self._empty_reads >= cfg.clear_reads:
+                if self._submitted_prompt is not None:
+                    debuglog.log(f"prompt '{self._submitted_prompt}' went away -> re-armed")
                 self._submitted_prompt = None  # prompt gone -> re-arm
             self._emit(status=read.error or "Waiting for letters…")
             return
@@ -137,28 +152,35 @@ class Engine:
             self._emit(status=f"Reading '{text}'…")
             return
 
+        if text != self._logged_read:
+            self._logged_read = text
+            debuglog.log(f"read '{text}' conf={conf:.0f} turn={turn}")
+
         if text != self._submitted_prompt:
             self._attempted = set()  # brand-new prompt
-            # A changed prompt means the game has moved on; don't backspace into it.
-            self._pending_erase = 0
             self._typing_failed = False
             self._submit(text, now)
         elif self._typing_failed and now - self._submitted_at >= max(cfg.poll_interval, 0.5):
-            # A failed injection is not a rejected word. Retry the SAME answer,
-            # first removing only the characters confirmed as typed.
+            # A failed injection is not a rejected word: retry, first removing what
+            # was confirmed typed. Always cleaned, even if clear_before_retry is off.
+            debuglog.log(f"typing had failed -> retrying prompt '{text}'")
             self._emit(status="Typing failed; cleaning up and retrying…")
-            # Partial failed input is always cleaned, even if cleanup is disabled
-            # for fully submitted/rejected answers.
-            self._submit(text, now, erase=self._pending_erase)
+            self._submit(text, now)
         elif cfg.retry_next_word and now - self._submitted_at >= cfg.retry_after:
             if cfg.auto_ban_rejected and self._last_typed:
                 self.db.ban(self._last_typed)   # prompt unchanged: game refused it
+            debuglog.log(f"prompt '{text}' unchanged {now - self._submitted_at:.1f}s after typing "
+                         f"'{self._last_typed}' -> treating as refused")
             self._emit(status=f"'{self._last_typed}' seems refused; trying another word…")
-            erase = getattr(self.typer, "last_typed_len", 0) if cfg.clear_before_retry else 0
-            self._submit(text, now, erase=erase)  # same prompt still up: answer was rejected?
+            self._submit(text, now)  # same prompt still up: answer was rejected?
         # else: already answered this prompt; wait for it to change
 
-    def _submit(self, text: str, now: float, erase: int = 0) -> None:
+    def _forget_box(self) -> None:
+        reset = getattr(self.typer, "reset_box", None)
+        if reset:
+            reset()
+
+    def _submit(self, text: str, now: float) -> None:
         sol = self.db.solve(text, self.cfg, exclude=self._attempted)
         if not sol.word:
             self._submitted_prompt, self._submitted_at = text, now
@@ -166,22 +188,41 @@ class Engine:
             return
         self._emit(word=sol.word, corrected=sol.corrected, alternatives=sol.alternatives,
                    status=f"Typing '{sol.word}'…")
+        # Typing again soon after the last attempt: the game keeps a refused word in
+        # the box, so erase it first. This does not depend on the prompt text, which
+        # OCR can misread or which can flicker away and come back.
+        erase = 0
+        recent = self._dirty_at is not None and now - self._dirty_at <= self.cfg.erase_window
+        if recent and (self.cfg.clear_before_retry or self._typing_failed):
+            # more presses than letters typed: the prompt itself can't be erased
+            erase = getattr(self.typer, "last_typed_len", 0) + self.cfg.erase_extra
+        else:
+            self._forget_box()      # long ago, or the game clears the box itself
+        debuglog.log(f"submit prompt='{text}' word='{sol.word}' erase={erase} "
+                     f"(last typed {'never' if self._dirty_at is None else f'{now - self._dirty_at:.1f}s ago'}, "
+                     f"last_typed_len={getattr(self.typer, 'last_typed_len', '?')})")
         t0 = time.monotonic()
         result = self.typer.type_word(sol.word, skip=self._already_shown(sol), erase=erase)
         typing_time = time.monotonic() - t0
+        debuglog.log(f"result ok={result.ok} busy={result.busy}: {result.message}")
+        if result.busy:             # the keyboard is in use elsewhere: nothing pressed, try next poll
+            self._emit(status=result.message)
+            return
         if result.ok:
-            self._pending_erase = 0
             self._typing_failed = False
             self._attempted.add(sol.word)
             self._last_typed = sol.word
             self.db.mark_used(sol.word)
             # time the game's reaction from when typing FINISHED, not when it began
             self._submitted_prompt, self._submitted_at = text, now + typing_time
+            self._dirty_at = now + typing_time
         else:
-            # A failed injection is not a rejected/invalid dictionary word.
-            self._pending_erase = max(0, int(getattr(self.typer, "last_typed_len", 0)))
+            # Typing broke half way. Remember that the box may hold some of our
+            # letters, and retry the same answer shortly (see step()).
             self._typing_failed = True
             self._submitted_prompt, self._submitted_at = text, now + typing_time
+            if getattr(self.typer, "last_typed_len", 0) > 0:
+                self._dirty_at = now + typing_time
         self._emit(status=result.message)
 
     def _already_shown(self, sol: Solution) -> int:

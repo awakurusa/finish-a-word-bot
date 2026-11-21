@@ -88,11 +88,12 @@ class RecordingKB:
     def press_char(self, c): self.events.append(("char", c))
     def press_key(self, k): self.events.append(("key", k))
     def press_enter(self): self.events.append(("enter",))
-    def press_backspace(self): self.events.append(("backspace",))
+    def press_backspace(self, hold=None): self.events.append(("backspace",))
 
 
 def make_typer(**kw):
     cfg = Config(); cfg.typing_delay = 0; cfg.pre_type_delay = 0
+    cfg.erase_delay = 0; cfg.erase_pause = 0
     for k, v in kw.items():
         setattr(cfg, k, v)
     t = Typer(cfg); t._kb = RecordingKB()
@@ -216,7 +217,7 @@ def test_old_config_with_stale_defaults_is_migrated(tmp_path):
                                 "selection": "reliable", "min_confidence": 50.0,
                                 "region": [5, 5, 50, 50], "press_enter": False}))
     c = Config.load(path)
-    assert c.typing_backend == "sendinput" and c.selection == "hard_ending"
+    assert c.typing_backend == "sendinput" and c.selection == Config().selection == "reliable"
     assert c.region == [5, 5, 50, 50] and c.press_enter is False   # real choices kept
 
 
@@ -253,3 +254,81 @@ def test_typer_without_erase_does_not_backspace():
     t = make_typer()
     assert t.type_word("ab").ok
     assert ("backspace",) not in t._kb.events
+
+
+def test_typer_pauses_after_erasing_before_typing(monkeypatch):
+    t = make_typer(erase_delay=0.06, erase_pause=0.4)
+    monkeypatch.setattr("finish_the_word.typer.time.sleep",
+                        lambda s: t._kb.events.append(("sleep", s)) if s else None)
+    r = t.type_word("stick", skip=2, erase=2)
+    assert t._kb.events == [("backspace",), ("sleep", 0.06), ("backspace",), ("sleep", 0.06),
+                            ("sleep", 0.4), ("char", "i"), ("char", "c"), ("char", "k"),
+                            ("enter",)]
+    assert "after 2 backspaces" in r.message
+
+
+def test_typer_no_pause_when_nothing_to_erase(monkeypatch):
+    t = make_typer(erase_pause=0.4)
+    slept = []
+    monkeypatch.setattr("finish_the_word.typer.time.sleep", lambda s: slept.append(s))
+    t.type_word("ab")
+    assert 0.4 not in slept
+
+
+def test_backspace_keeps_the_same_pacing_rules_as_letters():
+    # Roblox misses key presses held < ~50 ms, so Backspace must not have its own
+    # shorter hold: the typer calls press_backspace() with no timing override and
+    # the keyboard holds it for key_hold like every other key.
+    import inspect
+    from finish_the_word import typer as typer_mod
+    assert not inspect.signature(typer_mod._PyAutoGuiKeyboard.press_backspace).parameters.keys() - {"self"}
+    assert Config().erase_delay >= 0.03 and Config().erase_pause >= 0.1
+    assert not hasattr(Config(), "erase_hold")
+
+
+def test_typer_tracks_exactly_what_is_left_after_a_mid_word_failure():
+    t = make_typer()
+    calls = {"n": 0}
+    orig = t._kb.press_char
+
+    def flaky(ch):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("SendInput was blocked")
+        orig(ch)
+    t._kb.press_char = flaky
+    r = t.type_word("stick")
+    assert not r.ok and not r.busy and t.last_typed_len == 2     # 's','t' got through
+
+
+def test_typer_counts_down_while_erasing_and_up_while_typing():
+    t = make_typer()
+    t.last_typed_len = 4                                         # four of our letters in the box
+    assert t.type_word("stick", skip=2, erase=6).ok              # over-erase by 2
+    assert t.last_typed_len == 3                                 # now only 'ick'
+    t.last_typed_len = 2
+    t._kb.press_backspace = lambda: (_ for _ in ()).throw(RuntimeError("blocked"))
+    assert not t.type_word("stick", skip=2, erase=3).ok
+    assert t.last_typed_len == 2                                 # nothing was erased
+
+
+def test_typer_reset_box_forgets_everything():
+    t = make_typer()
+    t.type_word("zinc")
+    t.reset_box()
+    assert t.last_typed_len == 0
+
+
+def test_second_typing_job_is_refused_instead_of_interleaving():
+    t = make_typer()
+    seen = {}
+
+    def reenter(ch):
+        if "inner" not in seen:
+            seen["inner"] = t.type_word("other")                 # while the first job is mid-word
+        t._kb.events.append(("char", ch))
+    t._kb.press_char = reenter
+    assert t.type_word("zinc").ok
+    assert seen["inner"].busy and not seen["inner"].ok
+    assert [e for e in t._kb.events if e[0] == "char"] == [("char", c) for c in "zinc"]
+    assert t.type_word("zinc").ok                                # lock was released
