@@ -41,30 +41,133 @@ def foreground_title() -> str:
     return _window_title(ctypes.windll.user32.GetForegroundWindow())
 
 
-def find_hwnd(title: str):
-    """Handle of the visible window whose title best matches `title`
-    (exact match beats substring match), or None."""
-    if not IS_WINDOWS:
-        return None
+# The game's own process. RobloxPlayerBeta.exe is the player; RobloxStudioBeta.exe
+# (Studio) deliberately does not match.
+GAME_PROCESS = "robloxplayer"
+
+# Programs whose window titles often contain the word "Roblox" (a Discord channel
+# called #roblox, a terminal sitting in a "roblox" folder, an editor tab...) but
+# are never the game. They are skipped for a title that only *contains* the text.
+_OTHER_APP_PREFIXES = ("discord", "slack", "telegram", "whatsapp", "skype", "spotify", "zoom")
+_OTHER_APP_EXACT = {"teams", "ms-teams", "signal", "explorer", "notepad", "code", "cmd",
+                    "powershell", "pwsh", "windowsterminal", "wt", "conhost", "mintty",
+                    "python", "pythonw"}
+
+
+def _is_other_app(exe: str) -> bool:
+    stem = exe.lower().rsplit(".", 1)[0]
+    return stem in _OTHER_APP_EXACT or stem.startswith(_OTHER_APP_PREFIXES)
+
+
+def rank_window(title: str, exe: str, want: str) -> int | None:
+    """How well a window (its title and process file name) fits `want`; lower is
+    better, None means "not the game". 0 = the Roblox player process, 1 = exact
+    title, 2 = title contains it and the program isn't a chat app/terminal/editor."""
+    t, e, w = title.lower(), exe.lower(), want.lower()
+    if not t or not w:
+        return None                    # untitled helper windows are never the game
+    if GAME_PROCESS in e and "roblox" in w:
+        return 0
+    if t == w:
+        return 1
+    if w in t and not _is_other_app(e):
+        return 2
+    return None
+
+
+def pick_window(candidates, want: str):
+    """Best window handle from [(hwnd, title, exe, pid), ...] listed topmost first.
+    Equal ranks go to the topmost window."""
+    best, best_rank = None, None
+    for hwnd, title, exe, _pid in candidates:
+        r = rank_window(title, exe, want)
+        if r is not None and (best_rank is None or r < best_rank):
+            best, best_rank = hwnd, r
+    return best
+
+
+def _process_name(hwnd) -> str:
+    """Lower-case file name of the program owning `hwnd` ('' if unknown)."""
     import ctypes
     from ctypes import wintypes
 
+    try:
+        user32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                   wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        proc = k32.OpenProcess(0x1000, False, pid.value)       # PROCESS_QUERY_LIMITED_INFORMATION
+        if not proc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if k32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
+                return buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            return ""
+        finally:
+            k32.CloseHandle(proc)
+    except Exception:
+        return ""
+
+
+def _enumerate_windows():
+    """[(hwnd, title, exe, pid)] for visible titled top-level windows, topmost
+    first, leaving out this tool's own windows."""
+    import ctypes
+    import os
+    from ctypes import wintypes
+
     user32 = ctypes.windll.user32
-    found: list[tuple[int, int]] = []  # (rank, hwnd)
-    want = title.lower()
+    out = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def enum_cb(hwnd, _lparam):
         if user32.IsWindowVisible(hwnd):
-            t = _window_title(hwnd).lower()
-            if t == want:
-                found.append((0, hwnd))
-            elif want in t:
-                found.append((1, hwnd))
+            title = _window_title(hwnd)
+            if title:
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value != os.getpid():
+                    out.append((hwnd, title, _process_name(hwnd), pid.value))
         return True
 
     user32.EnumWindows(enum_cb, 0)
-    return sorted(found)[0][1] if found else None
+    return out
+
+
+def find_hwnd(title: str):
+    """Handle of the window that is the game (see rank_window), or None."""
+    if not IS_WINDOWS:
+        return None
+    return pick_window(_enumerate_windows(), title)
+
+
+def _foreground_info() -> tuple[str, str]:
+    """(title, program file name) of the window in front right now."""
+    import ctypes
+
+    hwnd = ctypes.windll.user32.GetForegroundWindow()
+    return _window_title(hwnd), _process_name(hwnd)
+
+
+def foreground_matches(title: str) -> bool:
+    """True if the window in front right now is the game: same rule as find_hwnd,
+    so a Discord window that merely has 'roblox' in its title doesn't count."""
+    if not IS_WINDOWS:
+        return True
+    fg_title, fg_exe = _foreground_info()
+    return rank_window(fg_title, fg_exe, title) is not None
+
+
+def describe_window(hwnd) -> str:
+    if not IS_WINDOWS or not hwnd:
+        return "none"
+    return f"'{_window_title(hwnd)}' ({_process_name(hwnd) or '?'})"
 
 
 def find_window_client_rect(title: str):

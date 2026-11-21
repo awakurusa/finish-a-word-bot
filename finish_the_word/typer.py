@@ -76,13 +76,17 @@ class Typer:
     def roblox_focused(self) -> bool:
         if not winutil.IS_WINDOWS:
             return True
-        return self.cfg.window_title.lower() in winutil.foreground_title().lower()
+        return winutil.foreground_matches(self.cfg.window_title)
 
     def _ensure_focus(self) -> str | None:
         """Make Roblox the active window. Returns an error message or None."""
         cfg = self.cfg
         if not winutil.IS_WINDOWS or self.roblox_focused():
             return None
+        try:
+            debuglog.log(f"focus: need '{cfg.window_title}', foreground is {winutil.foreground_title()!r}")
+        except Exception:
+            pass                                    # logging must never get in the way of typing
         if cfg.auto_focus_roblox:
             winutil.focus_window(cfg.window_title)      # polite: ask Windows
             if self.roblox_focused():

@@ -125,6 +125,7 @@ def test_typer_auto_focuses_roblox(monkeypatch):
     calls, fg = [], {"t": "Claude"}
     monkeypatch.setattr(winutil, "IS_WINDOWS", True)
     monkeypatch.setattr(winutil, "foreground_title", lambda: fg["t"])
+    monkeypatch.setattr(winutil, "_foreground_info", lambda: (fg["t"], "robloxplayerbeta.exe" if "Roblox" in fg["t"] else "other.exe"))
     monkeypatch.setattr(winutil, "focus_click_points", lambda title: [])
 
     def focus(title):
@@ -144,6 +145,7 @@ def test_clicks_roblox_window_when_focus_switch_fails(monkeypatch):
     state = {"fg": "Claude"}
     monkeypatch.setattr(winutil, "IS_WINDOWS", True)
     monkeypatch.setattr(winutil, "foreground_title", lambda: state["fg"])
+    monkeypatch.setattr(winutil, "_foreground_info", lambda: (state["fg"], "robloxplayerbeta.exe" if "Roblox" in state["fg"] else "other.exe"))
     monkeypatch.setattr(winutil, "focus_window", lambda title: False)   # Windows refuses
     monkeypatch.setattr(winutil, "focus_click_points", lambda title: [(100, 10), (500, 400)])
 
@@ -162,10 +164,12 @@ def test_no_click_when_already_focused_or_disabled(monkeypatch):
     t = make_typer()
     monkeypatch.setattr(winutil, "IS_WINDOWS", True)
     monkeypatch.setattr(winutil, "foreground_title", lambda: "Roblox")
+    monkeypatch.setattr(winutil, "_foreground_info", lambda: ("Roblox", "robloxplayerbeta.exe"))
     assert t.type_word("ab").ok
     assert not any(e[0] == "click" for e in t._kb.events)      # no answer box, no click
     t2 = make_typer(click_to_focus=False)
     monkeypatch.setattr(winutil, "foreground_title", lambda: "Claude")
+    monkeypatch.setattr(winutil, "_foreground_info", lambda: ("Claude", "claude.exe"))
     monkeypatch.setattr(winutil, "focus_window", lambda title: False)
     r = t2.type_word("ab")
     assert not r.ok and t2._kb.events == []
@@ -332,3 +336,26 @@ def test_second_typing_job_is_refused_instead_of_interleaving():
     assert seen["inner"].busy and not seen["inner"].ok
     assert [e for e in t._kb.events if e[0] == "char"] == [("char", c) for c in "zinc"]
     assert t.type_word("zinc").ok                                # lock was released
+
+
+def test_discord_in_front_is_not_mistaken_for_roblox(monkeypatch):
+    """The reported bug: a Discord window whose title contains 'roblox' counted as
+    the game, so the bot never switched to Roblox and typed into Discord."""
+    fg = {"t": "#roblox - My Server - Discord", "exe": "discord.exe"}
+    switched = []
+    monkeypatch.setattr(winutil, "IS_WINDOWS", True)
+    monkeypatch.setattr(winutil, "foreground_title", lambda: fg["t"])
+    monkeypatch.setattr(winutil, "_foreground_info", lambda: (fg["t"], fg["exe"]))
+    monkeypatch.setattr(winutil, "blocked_by_uipi", lambda title: False)
+    monkeypatch.setattr(winutil, "focus_click_points", lambda title: [])
+
+    def focus(title):
+        switched.append(title)
+        fg.update(t="Roblox", exe="robloxplayerbeta.exe")
+        return True
+    monkeypatch.setattr(winutil, "focus_window", focus)
+    t = make_typer()
+    assert not t.roblox_focused()
+    assert t.type_word("zinc").ok
+    assert switched == ["Roblox"]                      # it went to the game first...
+    assert [e for e in t._kb.events if e[0] == "char"]  # ...and only then typed

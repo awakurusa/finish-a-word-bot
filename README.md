@@ -114,6 +114,7 @@ If keys sometimes register and sometimes don't, raise `key_hold` (default `0.05`
 Look at the **Status** line in the panel after a word is chosen; it says exactly what happened.
 
 * *"Could not switch to the 'Roblox' window"*: Roblox isn't open or its window title differs; set `window_title`.
+* *The bot goes to Discord (or another app) instead of Roblox*: the game window is found by its program (`RobloxPlayerBeta.exe`) first, then by an exact title match, then by a title that merely contains `window_title`. Discord, Slack, terminals, editors and File Explorer are never chosen by that last, loose rule, so a `#roblox` channel can't be mistaken for the game. If you play in a browser, set `window_title` to something that appears in that tab's title. `python -m finish_the_word --diagnose` shows which window and program was matched.
 * *"SendInput was blocked"*: Roblox is running as Administrator. Run the terminal/PowerShell as Administrator too.
 * *"Typed 'word'" but nothing appears*: Roblox had focus but ignored the keys. Make sure no chat box is capturing input, and if your game needs a key to start typing, set `focus_key` (e.g. `"/"`). Try **Find & type (3s)** to test typing alone.
 * *"[dry run] would type"*: untick **Dry run**.

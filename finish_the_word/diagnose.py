@@ -35,7 +35,9 @@ def run(cfg: Config) -> int:
 
     print("\nRoblox window")
     hwnd = winutil.find_hwnd(title)
-    _line(f"Window matching '{title}'", "FOUND" if hwnd else "NOT FOUND (open Roblox / fix window_title)")
+    _line(f"Window matching '{title}'",
+          f"FOUND: {winutil.describe_window(hwnd)}" if hwnd
+          else "NOT FOUND (open Roblox / fix window_title)")
     if hwnd:
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
