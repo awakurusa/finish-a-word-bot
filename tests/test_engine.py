@@ -20,13 +20,13 @@ class FakeOCR:
 
 class FakeTyper:
     def __init__(self, ok=True):
-        self.typed, self.skips, self.erases, self.ok = [], [], [], ok
+        self.typed, self.skips, self.clears, self.ok = [], [], [], ok
         self.last_typed_len = 0
 
-    def type_word(self, word, skip=0, erase=0):
+    def type_word(self, word, skip=0, clear=False):
         self.typed.append(word)
         self.skips.append(skip)
-        self.erases.append(erase)
+        self.clears.append(clear)
         self.last_typed_len = len(word) - skip
         return TypeResult(self.ok, "typed" if self.ok else "no focus")
 
@@ -236,9 +236,9 @@ def test_retry_clock_starts_after_typing_finishes(db):
     import time
 
     class SlowTyper(FakeTyper):
-        def type_word(self, word, skip=0, erase=0):
+        def type_word(self, word, skip=0, clear=False):
             time.sleep(0.3)                      # typing itself takes 0.3 s
-            return super().type_word(word, skip, erase)
+            return super().type_word(word, skip, clear)
 
     eng, ocr, _ = make(db, retry_after=0.2)
     eng.typer = typer = SlowTyper()
@@ -250,17 +250,16 @@ def test_retry_clock_starts_after_typing_finishes(db):
     assert len(typer.typed) == n + 1             # now it tries the next word
 
 
-def test_retry_erases_what_the_previous_attempt_typed(db):
+def test_retry_clears_the_box_on_a_refused_word(db):
     eng, ocr, typer = make(db, selection="reliable", retry_after=1.0)
     _run(eng, ocr, "st", 0)                      # first word, prompt "st" skipped
-    first_len = typer.last_typed_len
-    assert first_len > 0 and typer.erases == [0]
+    assert typer.last_typed_len > 0 and typer.clears == [False]
     eng.step(frame(10), now=2.0)                 # prompt unchanged: refused -> retry
-    assert typer.erases == [0, first_len]
+    assert typer.clears == [False, True]
 
 
-def test_retry_does_not_erase_when_disabled(db):
+def test_retry_does_not_clear_when_disabled(db):
     eng, ocr, typer = make(db, selection="reliable", retry_after=1.0, clear_before_retry=False)
     _run(eng, ocr, "st", 0)
     eng.step(frame(10), now=2.0)
-    assert typer.erases == [0, 0]
+    assert typer.clears == [False, False]

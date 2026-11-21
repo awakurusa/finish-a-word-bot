@@ -13,13 +13,17 @@ from ctypes import wintypes
 from .winutil import IS_WINDOWS
 
 INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
-KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x0002, 0x0008
+KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_EXTENDEDKEY = 0x0002, 0x0008, 0x0001
 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
 MAPVK_VK_TO_VSC = 0
 VK_RETURN = 0x0D
 SCAN_ENTER = 0x1C
 VK_BACK = 0x08
 SCAN_BACKSPACE = 0x0E
+VK_DELETE = 0x2E
+SCAN_DELETE = 0x53          # extended key (the dedicated Delete, not numpad '.')
+VK_CONTROL = 0x11
+SCAN_CONTROL = 0x1D
 ULONG_PTR = ctypes.c_size_t
 
 
@@ -54,8 +58,10 @@ def _send(*inputs: INPUT) -> int:
     return ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
 
-def _key_event(vk: int, scan: int, up: bool, use_vk: bool) -> INPUT:
+def _key_event(vk: int, scan: int, up: bool, use_vk: bool, extended: bool = False) -> INPUT:
     flags = KEYEVENTF_KEYUP if up else 0
+    if extended:
+        flags |= KEYEVENTF_EXTENDEDKEY
     if use_vk:      # virtual key + scan code (some games want both)
         return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, scan, flags, 0, 0))
     return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, scan, flags | KEYEVENTF_SCANCODE, 0, 0))
@@ -79,15 +85,15 @@ class ScanCodeKeyboard:
         vk = user32.VkKeyScanW(ord(ch)) & 0xFF
         return vk, user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
 
-    def _tap(self, vk: int, scan: int) -> None:
+    def _tap(self, vk: int, scan: int, extended: bool = False) -> None:
         if scan == 0 and not self.use_vk:
             raise RuntimeError("No scan code for this key on your keyboard layout")
-        if not _send(_key_event(vk, scan, False, self.use_vk)):
+        if not _send(_key_event(vk, scan, False, self.use_vk, extended)):
             err = ctypes.GetLastError()
             raise RuntimeError(f"SendInput was blocked (error {err}). If Roblox runs as "
                                "Administrator, run this tool as Administrator too")
         time.sleep(self.hold)
-        _send(_key_event(vk, scan, True, self.use_vk))
+        _send(_key_event(vk, scan, True, self.use_vk, extended))
 
     def press_char(self, ch: str) -> None:
         self._tap(*self._codes_for_char(ch))
@@ -97,6 +103,24 @@ class ScanCodeKeyboard:
 
     def press_backspace(self) -> None:
         self._tap(VK_BACK, SCAN_BACKSPACE)
+
+    def press_delete(self) -> None:
+        self._tap(VK_DELETE, SCAN_DELETE, extended=True)
+
+    def select_all(self) -> None:
+        """Ctrl+A: select whatever is currently in the focused text box, so
+        the next keystroke (Delete, or the first typed letter) replaces it in
+        one shot instead of backspacing one character at a time."""
+        if not _send(_key_event(VK_CONTROL, SCAN_CONTROL, False, self.use_vk)):
+            err = ctypes.GetLastError()
+            raise RuntimeError(f"SendInput was blocked (error {err}). If Roblox runs as "
+                               "Administrator, run this tool as Administrator too")
+        try:
+            time.sleep(self.hold / 2)
+            self._tap(*self._codes_for_char("a"))
+            time.sleep(self.hold / 2)
+        finally:
+            _send(_key_event(VK_CONTROL, SCAN_CONTROL, True, self.use_vk))
 
     def press_key(self, name: str) -> None:
         raise RuntimeError(f"press_key({name!r}) is not supported by this backend; use a single character")

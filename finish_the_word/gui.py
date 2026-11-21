@@ -152,6 +152,25 @@ class App:
         ttk.Checkbutton(sf, text="Act when indicator is absent", variable=self.v_turn_inv).grid(row=9, column=2, sticky="w")
         ttk.Button(sf, text="Test turn check now", command=self._test_turn).grid(row=10, column=1, sticky="w", **pad)
 
+        # clearing a refused word
+        self.v_clear_method = tk.StringVar(value=self.cfg.clear_method)
+        ttk.Label(sf, text="Clear refused word").grid(row=11, column=0, sticky="w", **pad)
+        ttk.Combobox(sf, values=("select_all", "backspace"), textvariable=self.v_clear_method,
+                     width=12, state="readonly").grid(row=11, column=1, sticky="w", **pad)
+
+        # opponent word history
+        oh = ttk.LabelFrame(r, text="Opponent word history (optional)")
+        oh.pack(fill="x", **pad)
+        self.v_history_info = tk.StringVar(value=self._history_info())
+        ttk.Label(oh, textvariable=self.v_history_info, wraplength=340).grid(
+            row=0, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Button(oh, text="Select history region…", command=self._select_history_region).grid(
+            row=1, column=0, sticky="w", **pad)
+        ttk.Button(oh, text="Clear history region", command=self._clear_history_region).grid(
+            row=1, column=1, sticky="w", **pad)
+        self.v_opponent_count = tk.StringVar(value="0 words seen")
+        ttk.Label(oh, textvariable=self.v_opponent_count).grid(row=2, column=0, columnspan=2, sticky="w", **pad)
+
     # ---- settings -------------------------------------------------------
     def _pos_text(self) -> str:
         p = self.cfg.input_pos
@@ -173,6 +192,7 @@ class App:
         c.turn_check = self.v_turn.get()
         c.turn_text = self.v_turn_text.get().strip()
         c.turn_invert = self.v_turn_inv.get()
+        c.clear_method = self.v_clear_method.get()
         if save:
             c.save()
             self.v_status.set("Settings saved")
@@ -292,6 +312,30 @@ class App:
         self.v_status.set("Turn check: " + {True: "it IS your turn", False: "NOT your turn",
                                             None: "not configured (needs region + color/text)"}[r])
 
+    # ---- opponent word history -------------------------------------------
+    def _history_info(self) -> str:
+        c = self.cfg
+        if not c.history_region:
+            return ("No region set. If the game shows a log/list of words already "
+                    "played (by anyone), select it here so those words are never "
+                    "suggested, even on rounds this bot didn't see typed itself.")
+        return f"Watching region {c.history_region}"
+
+    def _select_history_region(self) -> None:
+        def done(l, t, w, h):
+            self.cfg.history_region = [l, t, w, h]
+            self.cfg.save()
+            self.v_history_info.set(self._history_info())
+            self.v_status.set("History region saved.")
+        self._select_region(done)
+
+    def _clear_history_region(self) -> None:
+        self.cfg.history_region = None
+        self.cfg.save()
+        self.engine.history.reset()
+        self.v_history_info.set(self._history_info())
+        self.v_status.set("History region cleared")
+
     # ---- actions --------------------------------------------------------
     def _toggle(self) -> None:
         if self._apply(save=True):
@@ -373,6 +417,9 @@ class App:
                         "keystrokes.\n\nRestart this tool as Administrator now?"):
                     self._restart_admin()
             self.v_turn_state.set({True: "YES", False: "no", None: "not checked"}[s.my_turn])
+            self.v_opponent_count.set(
+                f"{s.opponent_words_seen} word(s) seen"
+                + (f" — latest: {', '.join(s.last_opponent_words)}" if s.last_opponent_words else ""))
             self.btn.config(text=(f"Stop ({self.cfg.hotkey})" if self.engine.running
                                   else f"Start ({self.cfg.hotkey})"))
             if s.frame is not None and s.frame is not self._shown_frame:

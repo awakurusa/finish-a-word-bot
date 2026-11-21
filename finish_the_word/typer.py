@@ -32,6 +32,12 @@ class _PyAutoGuiKeyboard:
     def press_backspace(self):
         self.g.press("backspace")
 
+    def press_delete(self):
+        self.g.press("delete")
+
+    def select_all(self):
+        self.g.hotkey("ctrl", "a")
+
     def press_key(self, name):
         self.g.press(name)
 
@@ -79,10 +85,13 @@ class Typer:
         if not winutil.IS_WINDOWS or self.roblox_focused():
             return None
         if cfg.auto_focus_roblox:
-            winutil.focus_window(cfg.window_title)      # polite: ask Windows
-            if self.roblox_focused():
-                time.sleep(0.12)
-                return None
+            for attempt in range(max(1, cfg.focus_retries)):   # polite: ask Windows
+                winutil.focus_window(cfg.window_title)
+                if self.roblox_focused():
+                    time.sleep(0.12)
+                    return None
+                if attempt + 1 < cfg.focus_retries:
+                    time.sleep(0.05)
         if cfg.click_to_focus:                          # firm: click the window
             points = ([tuple(cfg.focus_click_pos)] if cfg.focus_click_pos
                       else winutil.focus_click_points(cfg.window_title))
@@ -102,11 +111,31 @@ class Typer:
                     f"(is it open, visible and not minimised? is the title right?)")
         return None
 
-    def type_word(self, word: str, skip: int = 0, erase: int = 0) -> TypeResult:
+    def _clear_box(self, kb) -> None:
+        """Clear whatever the box currently holds. "select_all" does it in two
+        keystrokes (Ctrl+A, Delete) no matter how long the word was; the older
+        "backspace" method presses Backspace once per letter `type_word` typed
+        last time, which is both slower and wrong if that count ever drifts
+        from what's really on screen (e.g. the game clears part of it itself)."""
+        cfg = self.cfg
+        if cfg.clear_method == "select_all" and hasattr(kb, "select_all"):
+            kb.select_all()
+            if cfg.typing_delay > 0:
+                time.sleep(cfg.typing_delay)
+            if hasattr(kb, "press_delete"):
+                kb.press_delete()
+            else:
+                kb.press_backspace()
+            return
+        for _ in range(max(0, self.last_typed_len)):
+            kb.press_backspace()
+            if cfg.typing_delay > 0:
+                time.sleep(cfg.typing_delay)
+
+    def type_word(self, word: str, skip: int = 0, clear: bool = False) -> TypeResult:
         """Type `word`. The first `skip` letters are not typed because the game
-        already shows them (the prompt); the rest and Enter are. `erase` presses
-        Backspace that many times first, to clear a refused word the game left
-        in the box."""
+        already shows them (the prompt); the rest and Enter are. `clear` empties
+        the box first, to get rid of a refused word the game left behind."""
         cfg = self.cfg
         if not word or not word.isalpha():
             return TypeResult(False, "Refusing to type an invalid word")
@@ -130,10 +159,8 @@ class Typer:
                 else:
                     kb.press_key(cfg.focus_key)
             time.sleep(cfg.pre_type_delay)
-            for _ in range(max(0, erase)):
-                kb.press_backspace()
-                if cfg.typing_delay > 0:
-                    time.sleep(cfg.typing_delay)
+            if clear:
+                self._clear_box(kb)
             self.last_typed_len = 0
             for ch in to_type.lower():
                 kb.press_char(ch)

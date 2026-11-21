@@ -94,7 +94,16 @@ class WordDB:
                 self.used = set()
 
     def mark_used(self, word: str) -> None:
-        self.used.add(word)
+        self.mark_used_many([word])
+
+    def mark_used_many(self, words) -> None:
+        """Like `mark_used`, but for several words at once (e.g. a batch of
+        opponent words read from a history region): one disk write instead of
+        one per word."""
+        new = {w for w in words if w and w not in self.used}
+        if not new:
+            return
+        self.used |= new
         if self.used_path:
             try:
                 self.used_path.write_text(json.dumps(sorted(self.used)), encoding="utf-8")

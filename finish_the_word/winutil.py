@@ -86,13 +86,29 @@ def find_window_client_rect(title: str):
 
 
 def focus_window(title: str) -> bool:
-    """Bring the matching window to the foreground. True if it ended up there."""
+    """Bring the matching window to the foreground. True if it ended up there.
+
+    Windows normally refuses SetForegroundWindow from a background process
+    (foreground-lock-stealing prevention), which is why a single plain call to
+    it is unreliable. AttachThreadInput briefly shares input state with
+    whichever thread currently owns the foreground, which is the standard way
+    around that restriction; the old Alt-tap trick is kept too since it helps
+    on some Windows builds even with AttachThreadInput in place.
+    """
     if not IS_WINDOWS:
         return True
     import ctypes
     import time
+    from ctypes import wintypes
 
     user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
     hwnd = find_hwnd(title)
     if hwnd is None:
         return False
@@ -100,12 +116,35 @@ def focus_window(title: str) -> bool:
         return True
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    # Windows only lets the foreground process steal focus; tapping Alt first
-    # is the standard trick that makes SetForegroundWindow succeed.
-    user32.keybd_event(0x12, 0, 0, 0)
-    user32.keybd_event(0x12, 0, 2, 0)
-    user32.SetForegroundWindow(hwnd)
-    for _ in range(10):
+        time.sleep(0.05)
+
+    fg_hwnd = user32.GetForegroundWindow()
+    cur_thread = kernel32.GetCurrentThreadId()
+    fg_thread = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+
+    attached_fg = attached_target = False
+    try:
+        if fg_thread and fg_thread != cur_thread:
+            attached_fg = bool(user32.AttachThreadInput(cur_thread, fg_thread, True))
+        if target_thread and target_thread not in (cur_thread, fg_thread):
+            attached_target = bool(user32.AttachThreadInput(cur_thread, target_thread, True))
+
+        user32.BringWindowToTop(hwnd)
+        # Windows only lets the foreground process steal focus; tapping Alt first
+        # is the standard trick that makes SetForegroundWindow succeed.
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetActiveWindow(hwnd)
+        user32.SetFocus(hwnd)
+    finally:
+        if attached_fg:
+            user32.AttachThreadInput(cur_thread, fg_thread, False)
+        if attached_target:
+            user32.AttachThreadInput(cur_thread, target_thread, False)
+
+    for _ in range(20):
         if user32.GetForegroundWindow() == hwnd:
             return True
         time.sleep(0.02)
@@ -141,6 +180,11 @@ def focus_click_points(title: str) -> list[tuple[int, int]]:
         top = user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(x, y)), 2)  # GA_ROOT
         if top == hwnd:
             ok.append((x, y))
+    if not ok and candidates:
+        # Nothing was clearly on top (maybe a click-through overlay sits over
+        # the game); clicking the window's own centre is still better than
+        # giving up on focusing it entirely.
+        ok.append(candidates[-1])
     return ok
 
 

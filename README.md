@@ -87,6 +87,19 @@ Without a turn check the bot answers whenever it can read a prompt. To make it a
 
 While it isn't your turn the bot keeps watching but never types, and it re-arms automatically so it answers again when your turn comes back with the same letters. Then just press **Start** (or F8) and leave it running.
 
+## Keeping track of words opponents have used
+
+If your game shows a log, history list, chat, or "last word" readout that
+includes words other players have already played, point the bot at it: click
+**Select history region…** in the **Opponent word history** panel. Any word
+read there is added to the used-word cache immediately, so the bot won't
+suggest or retype it later — even on a round where it never actually watched
+that word get typed (because it wasn't your turn, or the main capture region
+and this one show different things). This is separate from the main letter
+prompt, so it keeps working on opponents' turns and doesn't interfere with
+reading the prompt itself. Leave `history_region` unset (the default) to turn
+this off entirely.
+
 ## If Roblox is running as Administrator
 
 The tool restarts itself as Administrator automatically when it sees Roblox running that way (accept the Windows prompt), and the control panel has a **Restart as admin** button. Windows silently discards keystrokes and clicks sent by a normal program to an Administrator program. Then everything *looks* fine (the status says "Typed") but Roblox never receives anything. Fix: run this tool as Administrator too.
@@ -152,9 +165,13 @@ Created when you first save settings from the GUI. Key options:
 | `typing_backend` | `sendinput` | Hardware scan-code input. Alternatives: `sendinput_vk`, `pydirectinput`, `pyautogui` (find yours with `--test-keys`) |
 | `key_hold` | `0.05` | Seconds each key stays pressed; raise if letters get dropped |
 | `auto_focus_roblox` | `true` | Bring the Roblox window to the front before typing |
+| `focus_retries` | `3` | How many times to ask Windows for focus (AttachThreadInput + SetForegroundWindow) before falling back to clicking the window |
+| `clear_method` | `select_all` | How a refused word is cleared before retyping: `select_all` (Ctrl+A, Delete — two keystrokes regardless of word length) or `backspace` (one Backspace per letter, for games whose box doesn't treat Ctrl+A as select-all) |
 | `turn_check` | `none` | `none`, `color` or `text`: how the bot knows it's your turn (see below) |
 | `turn_region` / `turn_color` / `turn_text` | | Indicator region, learned color, or keyword (e.g. `your turn`) |
 | `turn_invert` | `false` | Act when the indicator is *absent* |
+| `history_region` | `null` | Optional region showing words already played by *anyone* (a log/list, "last word" readout, chat, etc). Words read there are marked used so the bot never suggests or retypes them, even on a turn it never watched play out |
+| `history_min_len` | `2` | Ignore OCR noise shorter than this in the history region |
 | `ocr_backend` | `tesseract` | Or `easyocr` (`pip install easyocr`, heavier) |
 | `retry_after` | `1.5` | If the same prompt is still showing this many seconds after the word was typed, assume the game refused it (e.g. an opponent already used it) and try the next-best word |
 | `auto_ban_rejected` | `false` | Also ban the refused word permanently. Only for games that refuse *invalid* words; leave off if refusals are words opponents already used |

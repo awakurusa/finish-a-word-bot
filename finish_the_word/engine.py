@@ -14,6 +14,7 @@ from . import winutil
 from .capture import CaptureError, ScreenCapture
 from .config import Config
 from .dictionary import Solution, WordDB, load_db
+from .history import HistoryTracker
 from .ocr import OCR, OCRResult, OCRUnavailable
 from .turn import TurnDetector
 from .typer import Typer
@@ -32,6 +33,8 @@ class State:
     alternatives: list = field(default_factory=list)
     frame: np.ndarray | None = field(default=None, repr=False)
     processed: np.ndarray | None = field(default=None, repr=False)
+    opponent_words_seen: int = 0         # running total read from the history region
+    last_opponent_words: list = field(default_factory=list)
 
 
 class Engine:
@@ -43,6 +46,7 @@ class Engine:
         db: WordDB | None = None,
         typer: Typer | None = None,
         turn: TurnDetector | None = None,
+        history: HistoryTracker | None = None,
         on_state: Callable[[State], None] | None = None,
     ):
         self.cfg = cfg
@@ -51,8 +55,10 @@ class Engine:
         self.db = db or load_db(cfg)
         self.typer = typer or Typer(cfg)
         self.turn = turn or TurnDetector(cfg, self.capture, self.ocr)
+        self.history = history or HistoryTracker(cfg, self.capture, self.ocr)
         self.on_state = on_state
         self.state = State()
+        self._opponent_total = 0
 
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -142,11 +148,10 @@ class Engine:
             if cfg.auto_ban_rejected and self._last_typed:
                 self.db.ban(self._last_typed)   # prompt unchanged: game refused it
             self._emit(status=f"'{self._last_typed}' seems refused; trying another word…")
-            erase = getattr(self.typer, "last_typed_len", 0) if cfg.clear_before_retry else 0
-            self._submit(text, now, erase=erase)  # same prompt still up: answer was rejected?
+            self._submit(text, now, retry=True)  # same prompt still up: answer was rejected?
         # else: already answered this prompt; wait for it to change
 
-    def _submit(self, text: str, now: float, erase: int = 0) -> None:
+    def _submit(self, text: str, now: float, retry: bool = False) -> None:
         sol = self.db.solve(text, self.cfg, exclude=self._attempted)
         if not sol.word:
             self._submitted_prompt, self._submitted_at = text, now
@@ -155,7 +160,8 @@ class Engine:
         self._emit(word=sol.word, corrected=sol.corrected, alternatives=sol.alternatives,
                    status=f"Typing '{sol.word}'…")
         t0 = time.monotonic()
-        result = self.typer.type_word(sol.word, skip=self._already_shown(sol), erase=erase)
+        clear = retry and self.cfg.clear_before_retry
+        result = self.typer.type_word(sol.word, skip=self._already_shown(sol), clear=clear)
         typing_time = time.monotonic() - t0
         if result.ok:
             self._attempted.add(sol.word)
@@ -165,6 +171,18 @@ class Engine:
             self._submitted_prompt, self._submitted_at = text, now + typing_time
         # on failure leave the prompt un-submitted so the next poll retries
         self._emit(status=result.message)
+
+    def poll_history(self) -> list[str]:
+        """Check the opponent-word-history region (if configured) and mark any
+        newly-seen words as used, so the bot never suggests a word someone
+        else already played even on a round it never saw typed itself."""
+        new = self.history.poll()
+        if new:
+            self.db.mark_used_many(new)
+            self._attempted.update(new)
+            self._opponent_total += len(new)
+            self._emit(opponent_words_seen=self._opponent_total, last_opponent_words=new)
+        return new
 
     def _already_shown(self, sol: Solution) -> int:
         """How many leading letters of the answer are already on screen as the
@@ -245,6 +263,7 @@ class Engine:
             try:
                 frame = self.capture.grab()
                 self.step(frame, turn=self.turn.check())
+                self.poll_history()   # opponents' words, independent of whose turn it is
             except OCRUnavailable as e:
                 self._emit(running=False, status=str(e))
                 return

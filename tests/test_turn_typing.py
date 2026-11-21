@@ -56,7 +56,7 @@ class FakeTyper:
     def __init__(self):
         self.typed = []
 
-    def type_word(self, w, skip=0, erase=0):
+    def type_word(self, w, skip=0, clear=False):
         from finish_the_word.typer import TypeResult
         self.typed.append(w)
         return TypeResult(True)
@@ -89,6 +89,8 @@ class RecordingKB:
     def press_key(self, k): self.events.append(("key", k))
     def press_enter(self): self.events.append(("enter",))
     def press_backspace(self): self.events.append(("backspace",))
+    def press_delete(self): self.events.append(("delete",))
+    def select_all(self): self.events.append(("select_all",))
 
 
 def make_typer(**kw):
@@ -240,16 +242,46 @@ def test_typer_skip_never_swallows_the_whole_word():
     assert t._kb.events == [("char", "b"), ("enter",)]
 
 
-def test_typer_erases_a_refused_word_before_retyping():
-    t = make_typer()
+def test_typer_clears_with_select_all_by_default():
+    t = make_typer()  # clear_method defaults to "select_all"
     assert t.type_word("still", skip=2).ok and t.last_typed_len == 3     # typed "ill"
     t._kb.events.clear()
-    assert t.type_word("stick", skip=2, erase=t.last_typed_len).ok
+    assert t.type_word("stick", skip=2, clear=True).ok
+    # two keystrokes clear the box no matter how long the previous word was
+    assert t._kb.events == [("select_all",), ("delete",), ("char", "i"),
+                            ("char", "c"), ("char", "k"), ("enter",)]
+
+
+def test_typer_clears_with_backspace_when_configured():
+    t = make_typer(clear_method="backspace")
+    assert t.type_word("still", skip=2).ok and t.last_typed_len == 3     # typed "ill"
+    t._kb.events.clear()
+    assert t.type_word("stick", skip=2, clear=True).ok
     assert t._kb.events == [("backspace",)] * 3 + [("char", "i"), ("char", "c"),
                                                    ("char", "k"), ("enter",)]
 
 
-def test_typer_without_erase_does_not_backspace():
+class _NoSelectAllKB:
+    """A backend that only knows the original four methods (no select_all/press_delete)."""
+    def __init__(self):
+        self.events = []
+    def click(self, x, y): self.events.append(("click", x, y))
+    def press_char(self, c): self.events.append(("char", c))
+    def press_key(self, k): self.events.append(("key", k))
+    def press_enter(self): self.events.append(("enter",))
+    def press_backspace(self): self.events.append(("backspace",))
+
+
+def test_typer_falls_back_to_backspace_when_backend_lacks_select_all():
+    t = make_typer()
+    t._kb = _NoSelectAllKB()
+    assert t.type_word("still", skip=2).ok
+    t._kb.events.clear()
+    assert t.type_word("stick", skip=2, clear=True).ok
+    assert t._kb.events[:3] == [("backspace",)] * 3
+
+
+def test_typer_without_clear_does_not_touch_the_box():
     t = make_typer()
     assert t.type_word("ab").ok
-    assert ("backspace",) not in t._kb.events
+    assert not any(e[0] in ("backspace", "delete", "select_all") for e in t._kb.events)

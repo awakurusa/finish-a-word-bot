@@ -9,10 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.json"
 WORDLIST_PATH = ROOT / "data" / "words.txt"
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 # Defaults that older versions wrote into config.json and that have since improved.
 _V1_DEFAULTS = {"typing_backend": "pyautogui", "typing_delay": 0.03, "selection": "reliable",
                 "min_confidence": 50.0}
+# New fields (clear_method, focus_retries, history_*) never appear in a config
+# written before CONFIG_VERSION 3, so they simply pick up the new defaults.
 
 
 @dataclass
@@ -64,6 +66,9 @@ class Config:
     typing_backend: str = "sendinput"
     key_hold: float = 0.05              # seconds each key stays down (Roblox needs ~50 ms)
     auto_focus_roblox: bool = True      # bring Roblox to the front before typing
+    # How many times to ask Windows for focus (AttachThreadInput + SetForegroundWindow)
+    # before giving up and falling back to clicking the window instead.
+    focus_retries: int = 3
     # If Windows won't switch focus, click on the Roblox window (title bar if it
     # has one, else a harmless spot) so it becomes the active window.
     click_to_focus: bool = True
@@ -106,11 +111,23 @@ class Config:
     # game refuses words because they are invalid. Words refused because an
     # opponent used them are fine in other rounds, so leave it off for those.
     auto_ban_rejected: bool = False
-    # The game leaves a refused word in the box, so before typing the next word
-    # press Backspace once per letter the bot typed. Set False if your game
-    # clears the box itself.
+    # The game leaves a refused word in the box, so clear it before typing the
+    # next word. Set False if your game clears the box itself.
     clear_before_retry: bool = True
+    # How to clear it: "select_all" selects everything (Ctrl+A) and deletes it
+    # in two keystrokes regardless of word length (fast, default); "backspace"
+    # presses Backspace once per letter the bot typed (slower, but doesn't
+    # rely on Ctrl+A being a "select all" shortcut in the game's text box).
+    clear_method: str = "select_all"
     hotkey: str = "F8"                  # global start/stop toggle (Windows)
+
+    # ---- opponent word tracking ------------------------------------------
+    # Optional region ([l, t, w, h]) that shows words already played by
+    # ANYONE (a history/log list, a "last word" readout, chat, etc). Any word
+    # read there is marked used so the bot never suggests or retypes it, even
+    # on a turn where it never saw that word typed itself. None disables it.
+    history_region: list | None = None
+    history_min_len: int = 2            # ignore shorter OCR noise in that region
 
     # --------------------------------------------------------------------
     def save(self, path: Path = CONFIG_PATH) -> None:
@@ -130,8 +147,11 @@ class Config:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 return cfg
-            if data.get("config_version", 1) < CONFIG_VERSION:
+            if data.get("config_version", 1) < 2:
                 # Files written by v1 stored a full copy of the old defaults.
+                # (Compared against the fixed version a migration targets, not
+                # the current CONFIG_VERSION, so a later bump here can't make
+                # an already-migrated v2+ config get re-migrated by mistake.)
                 for key, old_default in _V1_DEFAULTS.items():
                     if data.get(key) == old_default:
                         data.pop(key)
